@@ -46,7 +46,7 @@ function mainMarkup() {
   return `<main class="main">
     <header class="command-header"><div class="command-caption"><span data-i18n="commandCaption">${t('commandCaption')}</span><span class="shortcut" data-i18n="pasteShortcut">${t('pasteShortcut')}</span></div>
       <div class="topbar"><div class="composer rounded-md">
-        ${icon('link',{size:15})}<span class="platform-tag" data-platform hidden></span>
+        ${icon('link',{size:15})}<span class="platform-tag" data-platform-tag hidden></span>
         <textarea rows="1" data-url-input spellcheck="false" autocomplete="off" aria-label="${t('urlLabel')}" placeholder="${t('urlPlaceholder')}"></textarea>
         <span class="batch-hint" data-batch-hint hidden></span>
         <select class="quality-preset" data-quality-preset aria-label="${t('defaultQuality')}"><option value="2160">4K UHD</option><option value="1080p60">1080p60</option><option value="best">${t('qualityBest')}</option><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option><option value="worst">${t('qualityWorst')}</option><option value="audio">${t('qualityAudio')}</option></select>

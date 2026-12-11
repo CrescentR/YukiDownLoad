@@ -413,6 +413,37 @@ pub fn clear_log(task_id: &str) {
     let _ = std::fs::remove_file(log_path(task_id));
 }
 
+/// Age after which an orphaned task file is considered abandoned.
+pub const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Remove task metadata/log files in `dir` that have not been written for
+/// `max_age`. A live download keeps appending to its log, so it is never stale.
+pub fn sweep_stale_temp_files(dir: &Path, max_age: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let ours = (name.starts_with("yuki-meta-") || name.starts_with("yuki-log-")) && name.ends_with(".txt");
+        if !ours {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .filter(|meta| meta.is_file())
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= max_age);
+        if stale && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Read and parse a task's metadata file into (key, value) pairs.
 pub fn read_metadata(task_id: &str) -> Vec<(String, String)> {
     let Ok(contents) = std::fs::read_to_string(metadata_path(task_id)) else {
@@ -976,9 +1007,11 @@ pub fn spawn(
     redirect_output(&mut command, &log)
         .map_err(|error| format!("Could not create download log ({}): {error}", log.display()))?;
 
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("Could not start yt-dlp ({}): {error}", launch.runner))?;
+    let mut child = command.spawn().map_err(|error| {
+        // No supervisor will run for this task, so nothing else removes the log.
+        clear_log(task_id);
+        format!("Could not start yt-dlp ({}): {error}", launch.runner)
+    })?;
 
     let visible = redact(
         &std::iter::once(launch.program.clone())
@@ -1349,6 +1382,23 @@ fn apply_output_line(
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn only_stale_task_files_are_swept() {
+        let dir = std::env::temp_dir().join(format!("yuki-sweep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        for name in ["yuki-log-a.txt", "yuki-meta-a.txt", "other.txt", "yuki-log-a.bin"] {
+            std::fs::write(dir.join(name), "x").expect("write");
+        }
+        // Fresh files survive a 1-hour threshold; everything of ours goes at zero.
+        assert_eq!(sweep_stale_temp_files(&dir, std::time::Duration::from_secs(3600)), 0);
+        assert_eq!(sweep_stale_temp_files(&dir, std::time::Duration::ZERO), 2);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).expect("read").flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["other.txt", "yuki-log-a.bin"]);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
 
     #[test]
     #[ignore = "child process fixture for the combined download log regression test"]

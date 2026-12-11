@@ -54,7 +54,7 @@ export function patchHistoryHint() {
   if (input && input.tagName === "TEXTAREA") {
     input.rows = multiline ? Math.min(3, raw.split(/\r?\n/).length) : 1;
   }
-  const platform = document.querySelector("[data-platform]");
+  const platform = document.querySelector("[data-platform-tag]");
   if (platform) {
     const name = detectPlatform(findUrl(raw));
     platform.hidden = !name;

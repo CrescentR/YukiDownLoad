@@ -765,22 +765,22 @@ fn cancel_task(manager: State<Arc<DownloadManager>>, id: String) -> Result<(), S
 
 #[tauri::command]
 fn remove_task(app: AppHandle, manager: State<Arc<DownloadManager>>, id: String) -> Result<(), String> {
-    let had_child = {
+    let child = {
         let mut state = manager
             .state
             .lock()
             .map_err(|_| "Failed to lock task state".to_string())?;
-        let child = state.children.get(&id).cloned();
-        if let Some(ref child) = child {
-            download::terminate(child);
-        }
-        state.children.remove(&id);
+        let child = state.children.remove(&id);
         state.pending.retain(|queued| queued.id != id);
         state.payloads.remove(&id);
         state.tasks.remove(&id);
-        child.is_some()
+        child
     };
-    if !had_child {
+    // Terminate outside the lock: on Windows this waits for `taskkill`.
+    // The supervisor still owns the process and releases its queue slot.
+    if let Some(child) = &child {
+        download::terminate(child);
+    } else {
         download::clear_metadata(&id);
         download::clear_log(&id);
     }
@@ -791,25 +791,33 @@ fn remove_task(app: AppHandle, manager: State<Arc<DownloadManager>>, id: String)
     Ok(())
 }
 
+/// Drop every finished task from the queue state and return their ids.
+fn take_finished(state: &mut download::TaskState) -> Vec<String> {
+    let ids: Vec<String> = state
+        .tasks
+        .iter()
+        .filter(|(_, task)| !task.is_active())
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in &ids {
+        state.tasks.remove(id);
+        state.payloads.remove(id);
+    }
+    ids
+}
+
 #[tauri::command]
 fn clear_finished(manager: State<Arc<DownloadManager>>) -> Result<Vec<String>, String> {
-    let mut removed = Vec::new();
-    {
+    let removed = {
         let mut state = manager
             .state
             .lock()
             .map_err(|_| "Failed to lock task state".to_string())?;
-        let ids: Vec<String> = state
-            .tasks
-            .iter()
-            .filter(|(_, task)| !task.is_active())
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in ids {
-            state.tasks.remove(&id);
-            state.payloads.remove(&id);
-            removed.push(id);
-        }
+        take_finished(&mut state)
+    };
+    for id in &removed {
+        download::clear_metadata(id);
+        download::clear_log(id);
     }
     if !removed.is_empty() {
         let _ = manager
@@ -1297,6 +1305,11 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             if let Ok(dir) = app.path().resource_dir() { runtime::set_resource_dir(dir); }
+            // Files left behind by a crash or a forced quit. Only old ones are
+            // removed, so a second running instance keeps its live logs.
+            std::thread::spawn(|| {
+                download::sweep_stale_temp_files(&std::env::temp_dir(), download::STALE_TEMP_AGE);
+            });
             let handle = app.handle().clone();
             let manager = Arc::new(DownloadManager::new(handle.clone()));
             let _ = APP_HANDLE.set(handle);
@@ -1343,4 +1356,29 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn payload() -> DownloadPayload {
+        serde_json::from_value(json!({ "urls": ["https://a.test/v"] })).expect("payload")
+    }
+
+    #[test]
+    fn clearing_finished_tasks_keeps_active_ones() {
+        let mut state = download::TaskState::default();
+        for (id, status) in [("done", "completed"), ("bad", "failed"), ("live", "running"), ("wait", "paused")] {
+            let mut task = make_snapshot(id, &payload(), "");
+            task.status = status.into();
+            state.tasks.insert(id.into(), task);
+            state.payloads.insert(id.into(), payload());
+        }
+        let mut removed = take_finished(&mut state);
+        removed.sort();
+        assert_eq!(removed, ["bad", "done"]);
+        assert!(state.tasks.contains_key("live") && state.tasks.contains_key("wait"));
+        assert!(state.payloads.contains_key("live") && !state.payloads.contains_key("done"));
+    }
 }

@@ -63,6 +63,7 @@ pub fn invalidate_cache() {
 
 /// Construct a `Command` that suppresses transient console windows on Windows.
 pub fn hidden_command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut command = Command::new(program);
     #[cfg(windows)]
     {
