@@ -11,9 +11,7 @@ on:
     tags:
       - "yuki-v*"
 
-# Builds unsigned desktop installers and uploads them as Actions artifacts.
-# A `yuki-v*` tag additionally attaches them to a *draft* GitHub Release, which
-# stays private until it is published by hand.
+# Only tag builds pass installers to the draft release job.
 permissions:
   contents: read
 
@@ -93,13 +91,14 @@ jobs:
       - name: Build Tauri bundles
         run: npx tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} ${{ inputs.devtools && '--features devtools' || '' }}
 
-      - name: Upload installer artifacts
+      - name: Stage installers for the draft release
+        if: startsWith(github.ref, 'refs/tags/yuki-v')
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}${{ inputs.devtools && '-devtools' || '' }}
           path: ${{ matrix.bundle_glob }}
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1
 
   publish:
     name: Draft GitHub Release
