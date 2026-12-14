@@ -31,12 +31,16 @@ use std::{
 };
 
 const YTDLP_REPO: &str = "yt-dlp/yt-dlp";
+const MACOS_YTDLP_BINARY: &str = "yt-dlp_macos";
+const MACOS_YTDLP_ZIP: &str = "yt-dlp_macos.zip";
 const FFMPEG_REPO: &str = "BtbN/FFmpeg-Builds";
 const USER_AGENT: &str = "Yuki";
 /// Release assets exceed 40 MB on Linux; this is a sanity bound, not a target.
 const MAX_ASSET_BYTES: u64 = 320 * 1024 * 1024;
 /// How many times a transient network failure is retried.
 const DOWNLOAD_ATTEMPTS: u32 = 4;
+const DEPENDENCY_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+const MACOS_YTDLP_PROBE_TIMEOUT: Duration = Duration::from_secs(150);
 static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, thiserror::Error)]
@@ -77,6 +81,9 @@ pub struct UpdateCheck {
     pub release_url: Option<String>,
     /// True when nothing is installed yet.
     pub missing: bool,
+    /// True when Yuki does not manage updates for this component on this
+    /// platform (for example, FFmpeg on macOS is installed via Homebrew/system).
+    pub managed_externally: bool,
     pub error: Option<String>,
 }
 
@@ -424,8 +431,26 @@ fn binary_name() -> &'static str {
     }
 }
 
-pub fn managed_ytdlp_path(config_dir: &Path) -> PathBuf {
+fn managed_ytdlp_single_file(config_dir: &Path) -> PathBuf {
     managed_bin_dir(config_dir).join(binary_name())
+}
+
+fn managed_ytdlp_macos_dir(config_dir: &Path) -> PathBuf {
+    managed_bin_dir(config_dir).join("yt-dlp-macos")
+}
+
+pub fn managed_ytdlp_candidates(config_dir: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if cfg!(target_os = "macos") {
+        paths.push(managed_ytdlp_macos_dir(config_dir).join(MACOS_YTDLP_BINARY));
+    }
+    paths.push(managed_ytdlp_single_file(config_dir));
+    paths
+}
+
+fn has_unpacked_ytdlp(config_dir: &Path) -> bool {
+    let dir = managed_ytdlp_macos_dir(config_dir);
+    dir.join(MACOS_YTDLP_BINARY).is_file() && dir.join("_internal").is_dir()
 }
 
 /// Directory containing the managed FFmpeg, i.e. what `--ffmpeg-location` wants.
@@ -527,7 +552,7 @@ fn ytdlp_asset_candidates() -> Vec<&'static str> {
             vec!["yt-dlp.exe"]
         }
     } else if cfg!(target_os = "macos") {
-        vec!["yt-dlp_macos"]
+        vec![MACOS_YTDLP_ZIP, MACOS_YTDLP_BINARY]
     } else if cfg!(target_arch = "aarch64") {
         vec!["yt-dlp_linux_aarch64"]
     } else if cfg!(target_arch = "x86_64") {
@@ -546,9 +571,9 @@ fn pick_asset<'a>(assets: &'a [GhAsset], candidates: &[&str]) -> Option<&'a GhAs
 pub fn check_ytdlp(
     config_dir: &Path,
     current_version: Option<&str>,
+    managed_runner: Option<&str>,
     proxy: Option<&str>,
 ) -> UpdateCheck {
-    let _ = config_dir;
     let mut check = UpdateCheck {
         component: "ytdlp".into(),
         current_version: current_version.map(str::to_string),
@@ -559,6 +584,7 @@ pub fn check_ytdlp(
         published_at: None,
         release_url: None,
         missing: current_version.is_none(),
+        managed_externally: false,
         error: None,
     };
 
@@ -574,7 +600,10 @@ pub fn check_ytdlp(
                     check.asset_name = Some(asset.name.clone());
                     check.asset_size = Some(asset.size);
                     check.update_available = match current_version {
-                        Some(current) => is_newer(&release.tag_name, current),
+                        Some(current) => is_newer(&release.tag_name, current)
+                            || managed_runner.is_some_and(|runner| {
+                                can_migrate_ytdlp(config_dir, asset, &release.tag_name, current, Path::new(runner))
+                            }),
                         None => true,
                     };
                 }
@@ -593,6 +622,14 @@ pub fn check_ytdlp(
     check
 }
 
+fn can_migrate_ytdlp(config_dir: &Path, asset: &GhAsset, latest: &str, current: &str, runner: &Path) -> bool {
+    asset.name == MACOS_YTDLP_ZIP
+        && !is_newer(current, latest)
+        && runner.is_file()
+        && (runner != managed_ytdlp_macos_dir(config_dir).join(MACOS_YTDLP_BINARY)
+            || !has_unpacked_ytdlp(config_dir))
+}
+
 /// Download and install the latest standalone yt-dlp.
 pub fn install_ytdlp(
     config_dir: &Path,
@@ -605,33 +642,81 @@ pub fn install_ytdlp(
     let asset = pick_asset(&release.assets, &candidates)
         .ok_or_else(|| UpdateError::NoAsset(candidates.join(", ")))?;
 
-    let target = managed_ytdlp_path(config_dir);
-    let staging = target.with_extension(if cfg!(windows) { "download.exe" } else { "download" });
-    let _ = fs::remove_file(&staging);
-
-    let bytes = download(&asset.browser_download_url, &staging, proxy, progress)?;
-
-    // Integrity: a truncated or tampered binary must never be installed.
     let sums = release
         .assets
         .iter()
         .find(|candidate| candidate.name == "SHA2-256SUMS")
         .ok_or_else(|| UpdateError::Other("Release has no SHA2-256SUMS; refusing an unverified install".into()))?;
-    verify_checksum(&staging, &sums.browser_download_url, &asset.name, proxy).inspect_err(|_| {
-            let _ = fs::remove_file(&staging);
-        })?;
+    let install = |asset, progress: &mut dyn FnMut(u64, Option<u64>)| {
+        install_ytdlp_asset(config_dir, &release.tag_name, asset, sums, proxy, progress)
+    };
+    match install(asset, progress) {
+        Err(error) if asset.name == MACOS_YTDLP_ZIP && !has_unpacked_ytdlp(config_dir) => {
+            let Some(fallback) = pick_asset(&release.assets, &[MACOS_YTDLP_BINARY]) else {
+                return Err(error);
+            };
+            install(fallback, progress).map_err(|fallback_error| {
+                UpdateError::Other(format!("{MACOS_YTDLP_ZIP}: {error}; {MACOS_YTDLP_BINARY}: {fallback_error}"))
+            })
+        }
+        result => result,
+    }
+}
 
-    make_executable(&staging)?;
-    probe_binary(&staging, "--version")?;
+fn install_ytdlp_asset(
+    config_dir: &Path,
+    version: &str,
+    asset: &GhAsset,
+    sums: &GhAsset,
+    proxy: Option<&str>,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<InstallReport, UpdateError> {
+    let work = managed_bin_dir(config_dir).join(format!("ytdlp-stage-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&work)?;
+    let result = (|| {
+        let staged = work.join(binary_name());
+        let bytes = download(&asset.browser_download_url, &staged, proxy, progress)?;
+        verify_checksum(&staged, &sums.browser_download_url, &asset.name, proxy)?;
 
-    replace_file(&staging, &target)?;
+        let macos_dir = managed_ytdlp_macos_dir(config_dir);
+        let timeout = if cfg!(target_os = "macos") {
+            MACOS_YTDLP_PROBE_TIMEOUT
+        } else {
+            DEPENDENCY_PROBE_TIMEOUT
+        };
+        let target = if cfg!(target_os = "macos") && (asset.name == MACOS_YTDLP_ZIP || macos_dir.is_dir()) {
+            let extracted = work.join("extracted");
+            let program = extracted.join(MACOS_YTDLP_BINARY);
+            if asset.name == MACOS_YTDLP_ZIP {
+                extract_zip(&staged, &extracted)?;
+                if !extracted.join("_internal").is_dir() {
+                    return Err(UpdateError::Other("yt-dlp archive is missing its _internal directory".into()));
+                }
+            } else {
+                fs::create_dir(&extracted)?;
+                fs::rename(&staged, &program)?;
+            }
+            make_executable(&program)?;
+            probe_binary(&program, "--version", timeout)?;
+            replace_directory(&extracted, &macos_dir)?;
+            macos_dir.join(MACOS_YTDLP_BINARY)
+        } else {
+            let target = managed_ytdlp_single_file(config_dir);
+            make_executable(&staged)?;
+            probe_binary(&staged, "--version", timeout)?;
+            replace_file(&staged, &target)?;
+            target
+        };
 
-    Ok(InstallReport {
-        component: "ytdlp".into(),
-        version: release.tag_name,
-        path: target.display().to_string(),
-        bytes,
-    })
+        Ok(InstallReport {
+            component: "ytdlp".into(),
+            version: version.into(),
+            path: target.display().to_string(),
+            bytes,
+        })
+    })();
+    let _ = fs::remove_dir_all(&work);
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -719,11 +804,12 @@ pub fn check_ffmpeg(
         published_at: None,
         release_url: None,
         missing: installed.is_none(),
+        managed_externally: false,
         error: None,
     };
 
     if cfg!(target_os = "macos") {
-        check.error = Some("FFmpeg on macOS is managed with Homebrew. Run brew install ffmpeg (or brew upgrade ffmpeg), then Recheck.".into());
+        check.managed_externally = true;
         return check;
     }
     match ffmpeg_releases(proxy) {
@@ -756,12 +842,7 @@ pub fn check_ffmpeg(
 fn extract_ffmpeg(archive: &Path, destination: &Path, is_zip: bool) -> Result<(), UpdateError> {
     fs::create_dir_all(destination)?;
     if is_zip {
-        let mut zip = zip::ZipArchive::new(fs::File::open(archive)?).map_err(|error| UpdateError::Archive {
-            archive: archive.display().to_string(), reason: error.to_string(),
-        })?;
-        zip.extract(destination).map_err(|error| UpdateError::Archive {
-            archive: archive.display().to_string(), reason: error.to_string(),
-        })?;
+        extract_zip(archive, destination)?;
     } else {
         let decoder = xz2::read::XzDecoder::new(fs::File::open(archive)?);
         tar::Archive::new(decoder).unpack(destination)?;
@@ -779,6 +860,15 @@ fn extract_ffmpeg(archive: &Path, destination: &Path, is_zip: bool) -> Result<()
     Ok(())
 }
 
+fn extract_zip(archive: &Path, destination: &Path) -> Result<(), UpdateError> {
+    let archive_error = |error: zip::result::ZipError| UpdateError::Archive {
+        archive: archive.display().to_string(),
+        reason: error.to_string(),
+    };
+    let mut zip = zip::ZipArchive::new(fs::File::open(archive)?).map_err(archive_error)?;
+    zip.extract(destination).map_err(archive_error)
+}
+
 fn make_executable(path: &Path) -> Result<(), UpdateError> {
     #[cfg(unix)]
     {
@@ -790,7 +880,7 @@ fn make_executable(path: &Path) -> Result<(), UpdateError> {
 }
 
 /// Bound validation so a corrupt binary cannot leave the updater stuck forever.
-fn probe_binary(path: &Path, flag: &str) -> Result<String, UpdateError> {
+fn probe_binary(path: &Path, flag: &str, timeout: Duration) -> Result<(), UpdateError> {
     use std::process::{Command, Stdio};
     let mut command = Command::new(path);
     command.arg(flag).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -799,15 +889,24 @@ fn probe_binary(path: &Path, flag: &str) -> Result<String, UpdateError> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = command.spawn()?;
     let started = std::time::Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
-            return if status.success() { Ok(String::new()) } else {
+            return if status.success() { Ok(()) } else {
                 Err(UpdateError::Other(format!("{} failed validation: {status}", path.display())))
             };
         }
-        if started.elapsed() > Duration::from_secs(20) {
+        if started.elapsed() > timeout {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
             let _ = child.kill();
             let _ = child.wait();
             return Err(UpdateError::Other("Dependency validation timed out".into()));
@@ -839,6 +938,11 @@ pub fn install_ffmpeg(
     proxy: Option<&str>,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<InstallReport, UpdateError> {
+    if cfg!(target_os = "macos") {
+        return Err(UpdateError::Other(
+            "FFmpeg on macOS is managed externally (for example with Homebrew: `brew install ffmpeg`).".into(),
+        ));
+    }
     let _guard = INSTALL_LOCK.try_lock().map_err(|_| UpdateError::Other("Another dependency installation is in progress".into()))?;
     let releases = ffmpeg_releases(proxy)?;
     let (tag, asset) = find_ffmpeg_asset(&releases)
@@ -868,7 +972,7 @@ pub fn install_ffmpeg(
         for name in [ffmpeg_binary_name(), if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" }] {
             let path = bin.join(name);
             make_executable(&path)?;
-            probe_binary(&path, "-version")?;
+            probe_binary(&path, "-version", DEPENDENCY_PROBE_TIMEOUT)?;
         }
         fs::write(extracted.join("VERSION"), &tag)?;
         // Keep provenance and license notices alongside downloaded executables.
@@ -1076,12 +1180,69 @@ mod tests {
     #[test]
     fn managed_paths_live_under_the_config_directory() {
         let dir = PathBuf::from("/tmp/yuki-config");
-        let target = managed_ytdlp_path(&dir);
-        assert!(target.starts_with(managed_bin_dir(&dir)));
+        let candidates = managed_ytdlp_candidates(&dir);
+        assert!(candidates.iter().all(|path| path.starts_with(managed_bin_dir(&dir))));
+        let target = candidates.last().unwrap();
         assert_eq!(target.file_name().unwrap().to_string_lossy(), binary_name());
         // FFmpeg goes in its own directory so it can be passed verbatim to
         // `--ffmpeg-location`.
         assert!(managed_ffmpeg_dir(&dir).starts_with(managed_bin_dir(&dir)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn same_version_macos_migration_prefers_the_zip_and_keeps_the_legacy_path() {
+        let dir = temp_dir();
+        let candidates = managed_ytdlp_candidates(&dir);
+        let bundle = managed_ytdlp_macos_dir(&dir);
+        let legacy = managed_ytdlp_single_file(&dir);
+        assert_eq!(candidates, [bundle.join(MACOS_YTDLP_BINARY), legacy.clone()]);
+        assert_eq!(ytdlp_asset_candidates(), [MACOS_YTDLP_ZIP, MACOS_YTDLP_BINARY]);
+
+        let asset = GhAsset {
+            name: MACOS_YTDLP_ZIP.into(),
+            browser_download_url: String::new(),
+            size: 0,
+            digest: None,
+        };
+        let version = "2026.12.06";
+        assert!(!can_migrate_ytdlp(&dir, &asset, version, version, &legacy));
+        fs::create_dir_all(managed_bin_dir(&dir)).unwrap();
+        fs::write(&legacy, b"legacy").unwrap();
+        assert!(can_migrate_ytdlp(&dir, &asset, version, version, &legacy));
+        assert!(!can_migrate_ytdlp(&dir, &asset, version, "2026.12.07", &legacy));
+
+        fs::create_dir_all(bundle.join("_internal")).unwrap();
+        fs::write(&candidates[0], b"directory build").unwrap();
+        assert!(!can_migrate_ytdlp(&dir, &asset, version, version, &candidates[0]));
+        assert!(can_migrate_ytdlp(&dir, &asset, version, version, &legacy));
+        assert_eq!(fs::read(legacy).unwrap(), b"legacy");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_ffmpeg_check_marks_external_without_error() {
+        let dir = temp_dir();
+
+        let installed = check_ffmpeg(&dir, Some("9.1"), None);
+        assert!(installed.managed_externally);
+        assert!(installed.error.is_none());
+        assert!(!installed.missing);
+        assert!(!installed.update_available);
+        assert_eq!(installed.current_version.as_deref(), Some("9.1"));
+
+        let missing = check_ffmpeg(&dir, None, None);
+        assert!(missing.managed_externally);
+        assert!(missing.error.is_none());
+        assert!(missing.missing);
+        assert!(!missing.update_available);
+        assert!(missing.current_version.is_none());
+
+        let mut progress = |_, _| {};
+        assert!(install_ffmpeg(&dir, None, &mut progress).is_err());
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

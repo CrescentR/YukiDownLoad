@@ -231,6 +231,7 @@ function updateCard(state, component, title) {
   let status;
   if (!info) status = "";
   else if (info.error) status = `<span style="color:var(--danger)">${escapeHtml(info.error)}</span>`;
+  else if (info.managedExternally) status = "";
   else if (info.updateAvailable)
     status = `<span style="color:var(--accent)">${t("updateAvailable", info.latestVersion || "?")}</span>`;
   else status = `<span style="color:var(--success)">${t("upToDate")}</span>`;
@@ -289,6 +290,9 @@ function depsSection(state) {
   const ffmpeg = state.ffmpeg;
   const runtime = state.runtime || {};
   const installed = Boolean(ffmpeg?.installed);
+  const ffmpegExternallyManaged = Boolean(
+    state.updates?.ffmpeg?.managedExternally || ffmpeg?.platform === "macos",
+  );
   const runtimeProblem = runtime.problem;
 
   // Show the launcher problem at the top: it is the more fundamental failure.
@@ -360,8 +364,8 @@ function depsSection(state) {
     </h3>
     <p class="dep-note" style="margin:-4px 0 10px">${t("updatesHint")} ${t("updateManagedHint")}</p>
     ${updateCard(state, "ytdlp", t("ytdlpComponent"))}
-    ${updateCard(state, "ffmpeg", t("ffmpegComponent"))}
-    ${installed || !state.updates?.ffmpeg?.assetName ? ffmpegCard : ""}
+    ${ffmpegExternallyManaged ? "" : updateCard(state, "ffmpeg", t("ffmpegComponent"))}
+    ${ffmpegExternallyManaged || installed || !state.updates?.ffmpeg?.assetName ? ffmpegCard : ""}
     <div style="height:14px"></div>
     <h3 style="margin:0 0 9px;font-size:11px;letter-spacing:0.6px;text-transform:uppercase;color:var(--text-2)">
       ${t("runtimeSource")}
@@ -438,6 +442,7 @@ export function patchSettings(state) {
     state.language,
     state.ffmpeg?.installed ?? "unknown",
     state.ffmpeg?.version ?? "",
+    state.ffmpeg?.platform ?? "",
     state.runtime?.jsRuntime ?? "",
     state.runtime?.ytdlpVersion ?? "",
     // Structural keys change the visible fields; edits are preserved because
@@ -457,6 +462,7 @@ export function patchSettings(state) {
           info?.currentVersion ?? "",
           info?.latestVersion ?? "",
           info?.updateAvailable ? 1 : 0,
+          info?.managedExternally ? 1 : 0,
           info?.error ? 1 : 0,
         ].join(":"),
       )

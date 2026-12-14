@@ -967,7 +967,7 @@ mod tests {
     #[test]
     fn managed_executable_parses_media_through_the_production_capture() {
         let config = crate::settings::diagnose_config_dir();
-        if !crate::update::managed_ytdlp_path(&config).is_file() {
+        if !crate::update::managed_ytdlp_candidates(&config).iter().any(|path| path.is_file()) {
             eprintln!("managed executable not installed; source launcher is tested separately");
             return;
         }
@@ -1196,7 +1196,7 @@ mod tests {
     fn managed_executable_previews_playlist_through_the_production_capture() {
         let url = std::env::var("YUKI_TEST_PROBE_URL").expect("set YUKI_TEST_PROBE_URL to the playlist URL");
         let config = crate::settings::diagnose_config_dir();
-        assert!(crate::update::managed_ytdlp_path(&config).is_file());
+        assert!(crate::update::managed_ytdlp_candidates(&config).iter().any(|path| path.is_file()));
         let started = std::time::Instant::now();
         let result = analyze_with(&url, &settings(), Some(&config));
         assert!(result.ok, "managed playlist analysis failed: {result:?}");

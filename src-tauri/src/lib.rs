@@ -100,6 +100,8 @@ fn make_snapshot(id: &str, payload: &DownloadPayload, output_dir: &str) -> TaskS
         duration: payload.duration,
         playlist_count: None,
         destination: None,
+        danmaku_files: Vec::new(),
+        danmaku_failures: Vec::new(),
         error: None,
         command: Vec::new(),
         logs: Vec::new(),
@@ -110,6 +112,91 @@ fn make_snapshot(id: &str, payload: &DownloadPayload, output_dir: &str) -> TaskS
 
 fn concurrency_limit(app: &AppHandle) -> usize {
     settings::load(app).max_concurrent_downloads.max(1) as usize
+}
+
+/// Fold per-entry JSONL reports from the Bilibili danmaku plugin into the task
+/// snapshot, verifying every reported ASS path actually exists and is non-empty.
+fn apply_danmaku_results(
+    task: &mut TaskSnapshot,
+    danmaku_mode: &str,
+    danmaku: &[serde_json::Value],
+    exit_code: Option<i32>,
+    language: &str,
+) {
+    let zh = language == "zh";
+    let mut failure_count = 0usize;
+
+    for item in danmaku {
+        let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        let path = item
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let error = item
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let count = item.get("count").and_then(|v| v.as_u64());
+
+        let valid_file = status == "completed"
+            && count != Some(0)
+            && path.is_some_and(|p| {
+                std::fs::metadata(p)
+                    .map(|meta| meta.is_file() && meta.len() > 0)
+                    .unwrap_or(false)
+            });
+
+        if valid_file {
+            if let Some(p) = path {
+                task.danmaku_files.push(p.to_string());
+            }
+        } else {
+            failure_count += 1;
+            let reason = error.unwrap_or(if status == "completed" {
+                "danmaku ASS file missing or empty"
+            } else {
+                "danmaku conversion failed"
+            });
+            task.danmaku_failures.push(reason.to_string());
+        }
+    }
+
+    let mode = danmaku_mode.trim();
+    if mode == "danmakuOnly" {
+        if let Some(first) = task.danmaku_files.first() {
+            task.destination = Some(first.clone());
+        }
+    }
+
+    if exit_code != Some(0) {
+        return;
+    }
+
+    if mode == "danmakuOnly" && task.danmaku_files.is_empty() {
+        let detail = task.danmaku_failures.first().map(String::as_str);
+        task.error = Some(match (zh, detail) {
+            (true, Some(reason)) => format!("未生成弹幕 ASS 文件（{reason}）。"),
+            (true, None) => "未生成弹幕 ASS 文件。".into(),
+            (false, Some(reason)) => format!("No danmaku ASS file was generated ({reason})."),
+            (false, None) => "No danmaku ASS file was generated.".into(),
+        });
+    } else if failure_count > 0 && mode == "danmakuOnly" {
+        let detail = task.danmaku_failures.first().map(String::as_str).unwrap_or("");
+        task.error = Some(if zh {
+            format!("有 {failure_count} 项弹幕获取失败（{detail}）；已保留生成的 ASS 文件。")
+        } else {
+            format!("Danmaku failed for {failure_count} item(s) ({detail}); generated ASS files were kept.")
+        });
+    } else if failure_count > 0 && mode == "ass" {
+        let detail = task.danmaku_failures.first().map(String::as_str).unwrap_or("");
+        task.error = Some(if zh {
+            format!("有 {failure_count} 项弹幕获取失败（{detail}）；视频文件已保留。")
+        } else {
+            format!("Danmaku failed for {failure_count} item(s) ({detail}); the video was kept.")
+        });
+    }
 }
 
 /// Shared entry point for creating a task, whether fresh or on retry.
@@ -229,6 +316,7 @@ fn spawn_task(manager: Arc<DownloadManager>, id: String, payload: DownloadPayloa
             download::terminate(&spawned.child);
             download::clear_metadata(&id);
             download::clear_log(&id);
+            download::clear_danmaku_result(&id);
             schedule_pending(manager);
             return;
         }
@@ -280,7 +368,9 @@ fn spawn_task(manager: Arc<DownloadManager>, id: String, payload: DownloadPayloa
         // Metadata was written to a file rather than stdout, so read it back
         // once the process has finished.
         let metadata = download::read_metadata(&id);
+        let danmaku = download::read_danmaku_results(&id);
         download::clear_metadata(&id);
+        download::clear_danmaku_result(&id);
         // The captured output has been folded into the task log; drop the file.
         download::clear_log(&id);
         let current_lang = settings::load(&manager.app).language;
@@ -310,20 +400,31 @@ fn spawn_task(manager: Arc<DownloadManager>, id: String, payload: DownloadPayloa
                 task.ended_at = None;
                 return;
             }
+            apply_danmaku_results(
+                task,
+                &payload.danmaku_mode,
+                &danmaku,
+                exit_code,
+                &current_lang,
+            );
             task.exit_code = exit_code;
             task.ended_at = Some(download::now());
             if task.status == "canceled" {
                 return;
             }
-            if exit_code == Some(0) {
+            let danmaku_only_missing =
+                payload.danmaku_mode.trim() == "danmakuOnly" && task.danmaku_files.is_empty();
+            if exit_code == Some(0) && !danmaku_only_missing {
                 task.status = "completed".into();
                 task.progress = Some(100.0);
                 task.speed = None;
                 task.eta = None;
             } else {
                 task.status = "failed".into();
-                task.error = download::explain_failure(&task.logs, &current_lang)
-                    .or_else(|| Some(format!("yt-dlp exited with code {}", exit_code.unwrap_or(-1))));
+                if task.error.is_none() {
+                    task.error = download::explain_failure(&task.logs, &current_lang)
+                        .or_else(|| Some(format!("yt-dlp exited with code {}", exit_code.unwrap_or(-1))));
+                }
             }
         });
 
@@ -470,7 +571,7 @@ fn save_settings(
         }
         return Err(error);
     }
-    runtime::invalidate_cache();
+    runtime::refresh_external_runtimes();
     // Start queued downloads immediately if `max_concurrent_downloads` increased.
     schedule_pending(manager.inner().clone());
     Ok(settings::load(&app))
@@ -480,7 +581,7 @@ fn save_settings(
 async fn runtime_info(manager: State<'_, Arc<DownloadManager>>) -> Result<runtime::RuntimeInfo, String> {
     let config = settings::config_dir(&manager.app);
     tauri::async_runtime::spawn_blocking(move || {
-        runtime::invalidate_cache();
+        runtime::refresh_external_runtimes();
         runtime::info_with(Some(&config))
     })
     .await
@@ -505,8 +606,9 @@ async fn check_updates(
             let current = deps::ffmpeg_status_with(Some(&config), &settings.ffmpeg_location).version;
             update::check_ffmpeg(&config, current.as_deref(), proxy.as_deref())
         } else {
-            let current = runtime::info_with(Some(&config)).ytdlp_version;
-            update::check_ytdlp(&config, current.as_deref(), proxy.as_deref())
+            let runtime = runtime::info_with(Some(&config));
+            let managed_runner = (runtime.mode == "managed").then_some(runtime.runner.as_str());
+            update::check_ytdlp(&config, runtime.ytdlp_version.as_deref(), managed_runner, proxy.as_deref())
         }
     })
     .await
@@ -546,7 +648,7 @@ async fn install_ytdlp_update(
     .map_err(|error| format!("update failed: {error}"))?
     .map_err(|error| error.to_string())?;
 
-    runtime::invalidate_cache();
+    runtime::invalidate_ytdlp_cache();
     Ok(report)
 }
 
@@ -578,7 +680,6 @@ async fn install_ffmpeg_update(
     .map_err(|error| format!("update failed: {error}"))?
     .map_err(|error| error.to_string())?;
 
-    runtime::invalidate_cache();
     Ok(report)
 }
 
@@ -783,6 +884,7 @@ fn remove_task(app: AppHandle, manager: State<Arc<DownloadManager>>, id: String)
     } else {
         download::clear_metadata(&id);
         download::clear_log(&id);
+        download::clear_danmaku_result(&id);
     }
     let _ = settings::remove_history_item(&app, &id);
     let _ = manager
@@ -818,6 +920,7 @@ fn clear_finished(manager: State<Arc<DownloadManager>>) -> Result<Vec<String>, S
     for id in &removed {
         download::clear_metadata(id);
         download::clear_log(id);
+        download::clear_danmaku_result(id);
     }
     if !removed.is_empty() {
         let _ = manager
@@ -959,10 +1062,11 @@ fn run_diagnose(url: &str) -> i32 {
         playlist_items: String::new(),
         audio_format: "mp3".into(),
         embed_metadata: settings.embed_metadata,
-        embed_thumbnail: settings.embed_thumbnail,
+        embed_thumbnail: Some(settings.embed_thumbnail),
         write_subtitles: false,
         write_auto_subtitles: settings.write_auto_subtitles,
-        embed_subtitles: settings.embed_subtitles,
+        embed_subtitles: Some(settings.embed_subtitles),
+        danmaku_mode: String::new(),
         write_info_json: settings.write_info_json,
         subtitle_langs: settings.subtitle_langs.clone(),
         cookies_browser: settings.cookies_browser.clone(),
@@ -1135,7 +1239,8 @@ fn run_check_updates() -> i32 {
     println!("current     : {:?}", runtime_info.ytdlp_version);
     println!("mode        : {}", runtime_info.mode);
 
-    let check = update::check_ytdlp(&config, runtime_info.ytdlp_version.as_deref(), proxy.as_deref());
+    let managed_runner = (runtime_info.mode == "managed").then_some(runtime_info.runner.as_str());
+    let check = update::check_ytdlp(&config, runtime_info.ytdlp_version.as_deref(), managed_runner, proxy.as_deref());
     println!("\nyt-dlp");
     println!("  current   : {:?}", check.current_version);
     println!("  latest    : {:?}", check.latest_version);
@@ -1155,6 +1260,9 @@ fn run_check_updates() -> i32 {
     println!("  latest    : {:?}", ffmpeg.latest_version);
     println!("  available : {}", ffmpeg.update_available);
     println!("  asset     : {:?} ({:?} bytes)", ffmpeg.asset_name, ffmpeg.asset_size);
+    if ffmpeg.managed_externally {
+        println!("  managed   : externally");
+    }
     if let Some(error) = &ffmpeg.error {
         println!("  error     : {error}");
     }
@@ -1176,7 +1284,7 @@ fn run_install_ytdlp() -> i32 {
     let settings_value = settings::load_for_diagnose();
     let proxy = update::resolve_proxy(Some(&settings_value.proxy));
     println!("== Yuki: install latest yt-dlp ==");
-    println!("target: {}", update::managed_ytdlp_path(&config).display());
+    println!("target: {}", update::managed_bin_dir(&config).display());
     println!("proxy : {}", proxy.clone().unwrap_or_else(|| "none".into()));
 
     let mut last = std::time::Instant::now();
@@ -1380,5 +1488,75 @@ mod tests {
         assert_eq!(removed, ["bad", "done"]);
         assert!(state.tasks.contains_key("live") && state.tasks.contains_key("wait"));
         assert!(state.payloads.contains_key("live") && !state.payloads.contains_key("done"));
+    }
+
+    #[test]
+    fn danmaku_only_rejects_empty_or_missing_ass_outputs() {
+        let mut task = make_snapshot("dm-empty", &payload(), "");
+        let records = vec![json!({
+            "id": "BV1empty",
+            "status": "failed",
+            "path": null,
+            "error": "no danmaku entries",
+            "count": 0
+        })];
+        apply_danmaku_results(&mut task, "danmakuOnly", &records, Some(0), "en");
+        assert!(task.danmaku_files.is_empty());
+        assert!(task.destination.is_none());
+        assert!(task.error.as_deref().unwrap_or("").contains("no danmaku entries"));
+
+        // Even if JSONL claims completed with count=0 or a non-existent path, Rust verifies disk state.
+        let mut forged = make_snapshot("dm-missing", &payload(), "");
+        let fake_records = vec![json!({
+            "id": "BV1fake",
+            "status": "completed",
+            "path": "/nonexistent/yuki-does-not-exist.danmaku.ass",
+            "error": null,
+            "count": 5
+        })];
+        apply_danmaku_results(&mut forged, "danmakuOnly", &fake_records, Some(0), "en");
+        assert!(forged.danmaku_files.is_empty());
+        assert!(forged.destination.is_none());
+        assert_eq!(forged.danmaku_failures.len(), 1);
+    }
+
+    #[test]
+    fn danmaku_results_verify_real_ass_and_keep_video_on_danmaku_failure() {
+        let dir = std::env::temp_dir().join(format!("yuki-dm-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ass = dir.join("ep1.danmaku.ass");
+        std::fs::write(&ass, "[Script Info]\nDialogue: 0,0:00:01.00,0:00:09.00,DanmakuScroll,,0,0,0,,{\\move(1920,22,-100,22)}hi\n").unwrap();
+
+        let mut only = make_snapshot("dm-ok", &payload(), "");
+        let ok_records = vec![json!({
+            "id": "BV1ok",
+            "status": "completed",
+            "path": ass.display().to_string(),
+            "error": null,
+            "count": 1
+        })];
+        apply_danmaku_results(&mut only, "danmakuOnly", &ok_records, Some(0), "en");
+        assert_eq!(only.danmaku_files.len(), 1);
+        assert_eq!(only.destination.as_deref(), Some(ass.to_string_lossy().as_ref()));
+        assert!(only.error.is_none());
+
+        // Video succeeded + danmaku failed -> keep video and explain danmaku failure.
+        let mut kept = make_snapshot("dm-kept", &payload(), "");
+        let fail_records = vec![json!({
+            "id": "BV1fail",
+            "status": "failed",
+            "path": null,
+            "error": "timed out",
+            "count": 0
+        })];
+        apply_danmaku_results(&mut kept, "ass", &fail_records, Some(0), "en");
+        assert!(kept.error.as_deref().unwrap_or("").contains("video was kept"));
+
+        // Video itself failed -> do not overwrite error with "video was kept".
+        let mut video_failed = make_snapshot("dm-vfail", &payload(), "");
+        apply_danmaku_results(&mut video_failed, "ass", &fail_records, Some(1), "en");
+        assert!(video_failed.error.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

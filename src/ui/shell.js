@@ -1,7 +1,7 @@
 import { $, escapeHtml, shortcut } from "../core/util.js";
 import { t } from "../core/i18n.js";
 import { icon, brandMark } from "./icons.js";
-import { patchPreview } from "./preview.js";
+import { patchComposerSelection, patchPreview } from "./preview.js";
 import { patchTaskList } from "./tasklist.js";
 import { patchDrawer } from "./drawer.js";
 import { patchSettings } from "./settings.js";
@@ -52,6 +52,10 @@ function mainMarkup() {
         <select class="quality-preset" data-quality-preset aria-label="${t('defaultQuality')}"><option value="2160">4K UHD</option><option value="1080p60">1080p60</option><option value="best">${t('qualityBest')}</option><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option><option value="worst">${t('qualityWorst')}</option><option value="audio">${t('qualityAudio')}</option></select>
         <button class="btn ghost sm" data-action="paste" title="${t('paste')}">${icon('clipboard',{size:13})}<span data-i18n="paste">${t('paste')}</span></button>
       </div><button class="btn outline" data-action="analyze">${icon('search',{size:14})}<span data-analyze-label>${t('analyze')}</span></button><button class="btn primary" data-action="download">${icon('arrow-down-to-line',{size:14})}<span data-i18n="download">${t('download')}</span></button></div>
+      <button type="button" class="composer-selection" data-action="edit-options" hidden>
+        ${icon("check-circle", { size: 14 })}<span data-composer-summary></span>
+        <span class="edit-selection"><span data-i18n="editOptions">${t("editOptions")}</span>${icon("chevron-right", { size: 13 })}</span>
+      </button>
     </header>
     <section class="content" data-content>
       <div class="section-head"><div><div class="eyebrow" data-i18n="localWorkspace">${t('localWorkspace')}</div><h2 data-section-title>${t('queueTitle')}</h2></div><span class="queue-total mono" data-section-meta></span><span class="spacer"></span><button class="btn ghost sm" data-action="clear-finished" data-clear-button hidden>${icon('trash',{size:13})}<span data-i18n="clearFinished">${t('clearFinished')}</span></button></div>
@@ -206,6 +210,10 @@ export function render(state) {
   rerenderStatic(state); patchNav(state); patchPreview(state); patchSectionHead(state);
   const allTasks = libraryTasks(state);
   patchTaskList(state,visibleTasks(state)); patchStatusBar(state); patchDeps(state); patchDrawer(state, allTasks); patchSettings(state);
+  patchComposerSelection(state);
+  for (const button of root.querySelectorAll('.topbar [data-action="analyze"], [data-action="download"], [data-action="edit-options"], .preview-actions button')) {
+    button.disabled = !!state.submitting;
+  }
   enhanceSelects(root || document);
 }
 export {visibleTasks as getVisibleTasks};

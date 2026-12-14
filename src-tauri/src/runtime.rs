@@ -11,11 +11,11 @@
 
 use serde::Serialize;
 use std::{
-    env,
+    env, fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Mutex, OnceLock},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// Marker printed by the import probe so a failing `python` cannot be mistaken
@@ -28,15 +28,51 @@ static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
 #[derive(Clone, PartialEq, Eq)]
 struct CacheKey {
     managed_dir: Option<PathBuf>,
+    managed_files: Vec<ManagedFile>,
     yuki_bin: Option<String>,
     studio_bin: Option<String>,
     python_env: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ManagedFile {
+    path: PathBuf,
+    size: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl ManagedFile {
+    fn read(path: PathBuf) -> Option<Self> {
+        let metadata = fs::metadata(&path).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        Some(Self {
+            path,
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+        })
+    }
 }
 
 struct CachedLaunch {
     key: CacheKey,
     resolved_at: Instant,
     launch: Launch,
+}
+
+impl CachedLaunch {
+    fn can_reuse(&self, key: &CacheKey) -> bool {
+        self.key == *key
+            && (self.launch.mode == "managed" || self.resolved_at.elapsed() < CACHE_TTL)
+    }
 }
 
 struct CachedJsRuntime {
@@ -51,10 +87,17 @@ pub fn set_resource_dir(path: PathBuf) {
     let _ = RESOURCE_DIR.set(path);
 }
 
-/// Clear cached launcher and JS runtime lookups after dependency installs or settings changes.
-pub fn invalidate_cache() {
+pub fn invalidate_ytdlp_cache() {
     if let Ok(mut guard) = LAUNCH_CACHE.lock() {
         *guard = None;
+    }
+}
+
+pub fn refresh_external_runtimes() {
+    if let Ok(mut guard) = LAUNCH_CACHE.lock() {
+        if guard.as_ref().is_some_and(|cached| cached.launch.mode != "managed") {
+            *guard = None;
+        }
     }
     if let Ok(mut guard) = JS_RUNTIME_CACHE.lock() {
         *guard = None;
@@ -88,6 +131,9 @@ fn compat_plugin_dir() -> Option<PathBuf> {
     candidates.into_iter().find(|dir| {
         dir.join("douyin-compat/yt_dlp_plugins/extractor/yuki_douyin.py")
             .is_file()
+            || dir
+                .join("bilibili-danmaku/yt_dlp_plugins/postprocessor/yuki_danmaku.py")
+                .is_file()
     })
 }
 
@@ -271,8 +317,10 @@ pub fn resolve_with(managed_dir: Option<&Path>) -> Launch {
 
     // 2. A standalone binary Yuki downloaded and manages itself.
     if let Some(dir) = managed_dir {
-        let managed = crate::update::managed_ytdlp_path(dir);
-        if managed.is_file() {
+        for managed in crate::update::managed_ytdlp_candidates(dir)
+            .into_iter()
+            .filter(|path| path.is_file())
+        {
             let mut launch = Launch {
                 runner: managed.display().to_string(),
                 program: managed.display().to_string(),
@@ -288,7 +336,7 @@ pub fn resolve_with(managed_dir: Option<&Path>) -> Launch {
                 return launch;
             }
             // A downloaded binary that will not run must not shadow a working
-            // install; fall through to the other sources.
+            // install; try the remaining candidates.
         }
     }
 
@@ -352,38 +400,36 @@ fn probe_version(launch: &Launch) -> Option<String> {
     ytdlp_version(launch)
 }
 
-/// Resolve the launcher using a short-lived cache to avoid spawning redundant
-/// probes on every queued download or URL analysis.
+/// Reuse a verified managed launcher until its files change. Other sources
+/// can appear on PATH at any time, so they still get a short cache lifetime.
 pub fn resolve_cached(managed_dir: Option<&Path>) -> Launch {
+    let Ok(mut cache) = LAUNCH_CACHE.lock() else {
+        return resolve_with(managed_dir);
+    };
+    let managed_files = managed_dir
+        .map(crate::update::managed_ytdlp_candidates)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(ManagedFile::read)
+        .collect();
     let key = CacheKey {
         managed_dir: managed_dir.map(Path::to_path_buf),
+        managed_files,
         yuki_bin: env::var("YUKI_YTDLP_BIN").ok(),
         studio_bin: env::var("YTDLP_STUDIO_BIN").ok(),
         python_env: env::var("PYTHON").ok(),
     };
 
-    if let Ok(guard) = LAUNCH_CACHE.lock() {
-        if let Some(cached) = guard.as_ref() {
-            let still_valid = cached.key == key
-                && cached.resolved_at.elapsed() < CACHE_TTL
-                && cached.launch.mode != "missing"
-                && (cached.launch.mode != "managed" || Path::new(&cached.launch.program).is_file());
-            if still_valid {
-                return cached.launch.clone();
-            }
-        }
+    if let Some(cached) = cache.as_ref().filter(|cached| cached.can_reuse(&key)) {
+        return cached.launch.clone();
     }
 
     let launch = resolve_with(managed_dir);
-    if launch.mode != "missing" {
-        if let Ok(mut guard) = LAUNCH_CACHE.lock() {
-            *guard = Some(CachedLaunch {
-                key,
-                resolved_at: Instant::now(),
-                launch: launch.clone(),
-            });
-        }
-    }
+    *cache = (launch.mode != "missing").then(|| CachedLaunch {
+        key,
+        resolved_at: Instant::now(),
+        launch: launch.clone(),
+    });
     launch
 }
 
@@ -482,7 +528,7 @@ pub fn info_with(managed_dir: Option<&Path>) -> RuntimeInfo {
         mode: launch.mode.into(),
         runner: launch.runner.clone(),
         repo_root: launch.cwd.display().to_string(),
-        ytdlp_version: launch.version.clone().or_else(|| ytdlp_version(&launch)),
+        ytdlp_version: launch.version,
         js_runtime: detect_js_runtime_cached(),
         problem: launch.problem.clone(),
     }
@@ -559,6 +605,42 @@ mod tests {
             version: None,
         };
         assert!(ytdlp_version(&launch).is_none());
+    }
+
+    #[test]
+    fn managed_launch_outlives_ttl_but_is_invalidated_by_a_replaced_binary() {
+        let dir = env::temp_dir().join(format!("yuki-cache-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let program = dir.join("yt-dlp");
+        fs::write(&program, b"original executable").unwrap();
+        let key = || CacheKey {
+            managed_dir: Some(dir.clone()),
+            managed_files: ManagedFile::read(program.clone()).into_iter().collect(),
+            yuki_bin: None,
+            studio_bin: None,
+            python_env: None,
+        };
+        let mut cached = CachedLaunch {
+            key: key(),
+            resolved_at: Instant::now() - CACHE_TTL * 2,
+            launch: Launch {
+                runner: program.display().to_string(),
+                program: program.display().to_string(),
+                prefix: Vec::new(),
+                cwd: dir.clone(),
+                python_path: None,
+                mode: "managed",
+                problem: None,
+                version: Some("2026.12.06".into()),
+            },
+        };
+        assert!(cached.can_reuse(&key()));
+        cached.launch.mode = "path";
+        assert!(!cached.can_reuse(&key()));
+        cached.launch.mode = "managed";
+        fs::write(&program, b"replacement executable").unwrap();
+        assert!(!cached.can_reuse(&key()));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

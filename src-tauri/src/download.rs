@@ -57,13 +57,16 @@ pub struct DownloadPayload {
     #[serde(default)]
     pub embed_metadata: bool,
     #[serde(default)]
-    pub embed_thumbnail: bool,
+    pub embed_thumbnail: Option<bool>,
     #[serde(default)]
     pub write_subtitles: bool,
     #[serde(default)]
     pub write_auto_subtitles: bool,
     #[serde(default)]
-    pub embed_subtitles: bool,
+    pub embed_subtitles: Option<bool>,
+    /// "off" | "ass" | "danmakuOnly"; legacy/missing payloads are off.
+    #[serde(default)]
+    pub danmaku_mode: String,
     #[serde(default)]
     pub write_info_json: bool,
     #[serde(default)]
@@ -127,6 +130,10 @@ pub struct TaskSnapshot {
     pub duration: Option<f64>,
     pub playlist_count: Option<usize>,
     pub destination: Option<String>,
+    #[serde(default)]
+    pub danmaku_files: Vec<String>,
+    #[serde(default)]
+    pub danmaku_failures: Vec<String>,
     pub error: Option<String>,
     /// Redacted command line, safe to show and copy.
     pub command: Vec<String>,
@@ -166,6 +173,8 @@ impl TaskSnapshot {
             duration: self.duration,
             playlist_count: self.playlist_count,
             destination: self.destination.clone(),
+            danmaku_files: self.danmaku_files.clone(),
+            danmaku_failures: self.danmaku_failures.clone(),
             error: self.error.clone(),
             command: self.command.clone(),
             logs: Vec::new(),
@@ -268,6 +277,7 @@ impl DownloadManager {
         for id in &task_ids {
             clear_metadata(id);
             clear_log(id);
+            clear_danmaku_result(id);
         }
     }
 }
@@ -278,6 +288,25 @@ fn push_pair(args: &mut Vec<String>, flag: &str, value: &str) {
         args.push(flag.into());
         args.push(clean.into());
     }
+}
+
+/// Keep user-selected normal subtitle languages while explicitly excluding
+/// Bilibili's raw `danmaku` XML track from yt-dlp's subtitle downloader.
+fn exclude_danmaku_sub_langs(raw: &str) -> String {
+    let mut parts: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|part| {
+            !part.is_empty()
+                && !part.eq_ignore_ascii_case("danmaku")
+                && !part.eq_ignore_ascii_case("-danmaku")
+        })
+        .collect();
+    if parts.is_empty() {
+        return "all,-live_chat,-danmaku".into();
+    }
+    parts.push("-danmaku");
+    parts.join(",")
 }
 
 fn parse_u32(value: &str) -> Option<u32> {
@@ -413,6 +442,20 @@ pub fn clear_log(task_id: &str) {
     let _ = std::fs::remove_file(log_path(task_id));
 }
 
+pub fn danmaku_result_path(task_id: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("yuki-danmaku-{task_id}.jsonl"))
+}
+
+pub fn clear_danmaku_result(task_id: &str) {
+    let _ = std::fs::remove_file(danmaku_result_path(task_id));
+}
+
+pub fn read_danmaku_results(task_id: &str) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(danmaku_result_path(task_id)).ok().into_iter()
+        .flat_map(|text| text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect::<Vec<_>>())
+        .collect()
+}
+
 /// Age after which an orphaned task file is considered abandoned.
 pub const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
@@ -426,7 +469,8 @@ pub fn sweep_stale_temp_files(dir: &Path, max_age: std::time::Duration) -> usize
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let ours = (name.starts_with("yuki-meta-") || name.starts_with("yuki-log-")) && name.ends_with(".txt");
+        let ours = ((name.starts_with("yuki-meta-") || name.starts_with("yuki-log-")) && name.ends_with(".txt"))
+            || (name.starts_with("yuki-danmaku-") && name.ends_with(".jsonl"));
         if !ours {
             continue;
         }
@@ -589,8 +633,25 @@ pub fn build_args_with_meta(
         args.push(template);
     }
 
+    let danmaku_mode = payload.danmaku_mode.trim();
+    match danmaku_mode {
+        "" | "off" | "ass" | "danmakuOnly" => {}
+        "mkv" | "burn" => return Err("Bilibili danmaku mode is not available yet; choose ASS or off.".into()),
+        other => return Err(format!("Unknown danmaku mode: {other}")),
+    }
+
     let custom = payload.format_id.trim();
-    if !custom.is_empty() {
+    if danmaku_mode == "danmakuOnly" {
+        // Keep a video format selector (when not audio-only) so yt-dlp populates
+        // requested_formats with the selected video resolution for the ASS canvas.
+        if !custom.is_empty() && quality != "audio" {
+            args.push("-f".into());
+            args.push(custom.to_string());
+        } else if quality != "audio" {
+            args.push("-f".into());
+            args.push(preset_selector(&quality));
+        }
+    } else if !custom.is_empty() {
         args.push("-f".into());
         args.push(custom.to_string());
         if quality == "audio" {
@@ -623,37 +684,66 @@ pub fn build_args_with_meta(
     }
     push_pair(&mut args, "--playlist-items", &payload.playlist_items);
 
-    let embed_metadata = payload.embed_metadata || settings.embed_metadata;
-    let embed_thumbnail = payload.embed_thumbnail || settings.embed_thumbnail;
-    let embed_subtitles = payload.embed_subtitles || settings.embed_subtitles;
-
-    if embed_metadata {
-        args.push("--embed-metadata".into());
-    }
-    if embed_thumbnail {
-        args.push("--embed-thumbnail".into());
-    }
-    let write_subs = payload.write_subtitles || embed_subtitles;
-    if write_subs {
-        args.push("--write-subs".into());
-    }
-    if payload.write_auto_subtitles || settings.write_auto_subtitles {
-        args.push("--write-auto-subs".into());
-    }
-    if embed_subtitles {
-        args.push("--embed-subs".into());
-    }
-    if payload.write_info_json || settings.write_info_json {
-        args.push("--write-info-json".into());
-    }
-
     let subtitle_langs = if payload.subtitle_langs.trim().is_empty() {
         settings.subtitle_langs.trim()
     } else {
         payload.subtitle_langs.trim()
     };
-    if write_subs || payload.write_auto_subtitles || embed_subtitles {
-        push_pair(&mut args, "--sub-langs", subtitle_langs);
+
+    if danmaku_mode == "danmakuOnly" {
+        if payload.write_info_json || settings.write_info_json {
+            args.push("--write-info-json".into());
+        }
+        args.extend([
+            "--skip-download".into(),
+            "--write-subs".into(),
+            "--sub-langs".into(),
+            "-all".into(),
+            "--use-postprocessor".into(),
+            "YukiDanmaku:when=before_dl".into(),
+        ]);
+    } else {
+        let embed_metadata = payload.embed_metadata || settings.embed_metadata;
+        let embed_thumbnail = payload.embed_thumbnail.unwrap_or(settings.embed_thumbnail);
+        let embed_subtitles = payload.embed_subtitles.unwrap_or(settings.embed_subtitles);
+        let write_subs = payload.write_subtitles || embed_subtitles;
+        let write_auto_subs = payload.write_auto_subtitles || settings.write_auto_subtitles;
+        let normal_subs = write_subs || write_auto_subs || embed_subtitles;
+
+        if embed_metadata {
+            args.push("--embed-metadata".into());
+        }
+        if embed_thumbnail {
+            args.push("--embed-thumbnail".into());
+        }
+        // Trigger Bilibili's subtitle extractor when danmaku is enabled even if
+        // normal subtitles are off; emit --write-subs at most once.
+        if write_subs || danmaku_mode == "ass" {
+            args.push("--write-subs".into());
+        }
+        if write_auto_subs {
+            args.push("--write-auto-subs".into());
+        }
+        if embed_subtitles {
+            args.push("--embed-subs".into());
+        }
+        if payload.write_info_json || settings.write_info_json {
+            args.push("--write-info-json".into());
+        }
+
+        if normal_subs {
+            let safe_langs = exclude_danmaku_sub_langs(subtitle_langs);
+            push_pair(&mut args, "--sub-langs", &safe_langs);
+        } else if danmaku_mode == "ass" {
+            args.extend(["--sub-langs".into(), "-all".into()]);
+        }
+
+        if danmaku_mode == "ass" {
+            args.extend([
+                "--use-postprocessor".into(),
+                "YukiDanmaku:when=before_dl".into(),
+            ]);
+        }
     }
 
     // Network / auth options. These are what make YouTube work at all when the
@@ -987,6 +1077,7 @@ pub fn spawn(
     // Start from clean files so stale content cannot be read back.
     clear_metadata(task_id);
     clear_log(task_id);
+    clear_danmaku_result(task_id);
 
     let (args, _urls) = build_args_with_meta(payload, settings, js_runtime, managed_dir, Some(&meta))?;
     if let Some(index) = args.iter().position(|arg| arg == "--cookies") {
@@ -998,6 +1089,10 @@ pub fn spawn(
         .args(&args)
         .current_dir(&launch.cwd)
         .stdin(Stdio::null());
+    let danmaku_mode = payload.danmaku_mode.trim();
+    if danmaku_mode == "ass" || danmaku_mode == "danmakuOnly" {
+        command.env("YUKI_DANMAKU_JSONL", danmaku_result_path(task_id));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1010,6 +1105,7 @@ pub fn spawn(
     let mut child = command.spawn().map_err(|error| {
         // No supervisor will run for this task, so nothing else removes the log.
         clear_log(task_id);
+        clear_danmaku_result(task_id);
         format!("Could not start yt-dlp ({}): {error}", launch.runner)
     })?;
 
@@ -1501,10 +1597,11 @@ mod tests {
             playlist_items: String::new(),
             audio_format: String::new(),
             embed_metadata: false,
-            embed_thumbnail: false,
+            embed_thumbnail: None,
             write_subtitles: false,
             write_auto_subtitles: false,
-            embed_subtitles: false,
+            embed_subtitles: None,
+            danmaku_mode: String::new(),
             write_info_json: false,
             subtitle_langs: String::new(),
             cookies_browser: String::new(),
@@ -1535,6 +1632,76 @@ mod tests {
 
     fn value_after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         position(args, flag).and_then(|index| args.get(index + 1)).map(String::as_str)
+    }
+
+    #[test]
+    fn picker_can_turn_off_embedding_for_one_download() {
+        let settings = Settings { embed_thumbnail: true, embed_subtitles: true, ..Settings::default() };
+        let mut request = payload(&["https://example.com/video"]);
+        let args = |request: &DownloadPayload| build_args_with_ffmpeg(request, &settings, None, None).unwrap().0;
+        let inherited = args(&request);
+        assert!(position(&inherited, "--embed-thumbnail").is_some());
+        assert!(position(&inherited, "--embed-subs").is_some());
+        request.embed_thumbnail = Some(false);
+        request.embed_subtitles = Some(false);
+        let explicit = args(&request);
+        assert!(position(&explicit, "--embed-thumbnail").is_none());
+        assert!(position(&explicit, "--embed-subs").is_none());
+        assert!(position(&explicit, "--write-subs").is_none());
+    }
+
+    #[test]
+    fn danmaku_modes_emit_safe_fixed_arguments() {
+        let mut request = payload(&["https://www.bilibili.com/video/BV1xx"]);
+        request.danmaku_mode = "ass".into();
+        let args = args_for(&request);
+        assert!(args.windows(2).any(|pair| pair == ["--use-postprocessor", "YukiDanmaku:when=before_dl"]));
+        assert_eq!(args.iter().filter(|a| a.as_str() == "--write-subs").count(), 1);
+        assert_eq!(args.iter().filter(|a| a.as_str() == "--sub-langs").count(), 1);
+        assert!(args.windows(2).any(|pair| pair == ["--sub-langs", "-all"]));
+        assert!(!args.contains(&"danmaku".into()));
+
+        // Coexistence: ass mode + normal subtitles MUST preserve selected normal
+        // subtitle languages while excluding raw danmaku XML, without appending -all.
+        let mut coex = payload(&["https://www.bilibili.com/video/BV1xx"]);
+        coex.danmaku_mode = "ass".into();
+        coex.embed_subtitles = Some(true);
+        coex.subtitle_langs = "en,zh-Hans".into();
+        let coex_args = args_for(&coex);
+        assert_eq!(coex_args.iter().filter(|a| a.as_str() == "--write-subs").count(), 1);
+        assert_eq!(coex_args.iter().filter(|a| a.as_str() == "--sub-langs").count(), 1);
+        assert!(coex_args.contains(&"--embed-subs".into()));
+        assert_eq!(value_after(&coex_args, "--sub-langs"), Some("en,zh-Hans,-danmaku"));
+        assert!(!coex_args.windows(2).any(|pair| pair == ["--sub-langs", "-all"]));
+        assert!(coex_args.windows(2).any(|pair| pair == ["--use-postprocessor", "YukiDanmaku:when=before_dl"]));
+
+        // Normal subtitles with danmaku off still exclude raw danmaku XML.
+        let mut subs_off = payload(&["https://www.bilibili.com/video/BV1xx"]);
+        subs_off.danmaku_mode = "off".into();
+        subs_off.embed_subtitles = Some(true);
+        subs_off.subtitle_langs = "all".into();
+        let subs_off_args = args_for(&subs_off);
+        assert_eq!(value_after(&subs_off_args, "--sub-langs"), Some("all,-danmaku"));
+
+        // danmakuOnly skips media download and avoids conflicting embed/auto-sub flags.
+        let mut only = payload(&["https://www.bilibili.com/video/BV1xx"]);
+        only.danmaku_mode = "danmakuOnly".into();
+        only.embed_subtitles = Some(true);
+        only.write_auto_subtitles = true;
+        let only_args = args_for(&only);
+        assert!(only_args.contains(&"--skip-download".into()));
+        assert_eq!(only_args.iter().filter(|a| a.as_str() == "--sub-langs").count(), 1);
+        assert_eq!(value_after(&only_args, "--sub-langs"), Some("-all"));
+        assert!(!only_args.contains(&"--embed-subs".into()));
+        assert!(!only_args.contains(&"--write-auto-subs".into()));
+        assert!(!only_args.contains(&"--merge-output-format".into()));
+        assert!(!only_args.windows(2).any(|pair| pair == ["--sub-langs", "danmaku"]));
+
+        request.danmaku_mode = "off".into();
+        let args = args_for(&request);
+        assert!(!args.contains(&"--use-postprocessor".into()));
+        request.danmaku_mode = "burn".into();
+        assert!(build_args_with_ffmpeg(&request, &Settings::default(), None, None).is_err());
     }
 
     // -- format selection ---------------------------------------------------
@@ -1701,6 +1868,8 @@ mod tests {
             duration: None,
             playlist_count: None,
             destination: None,
+            danmaku_files: Vec::new(),
+            danmaku_failures: Vec::new(),
             error: None,
             command: Vec::new(),
             logs: Vec::new(),

@@ -8,6 +8,8 @@
 import { detectPlatform, findUrl, findUrls, storage } from "../core/util.js";
 import { setLanguage, t } from "../core/i18n.js";
 import { call, isDesktop, pickDirectory, pickFile } from "../core/api.js";
+import { selectionFor } from "../core/selection.js";
+import { patchComposerSelection, patchPickerSelection } from "./preview.js";
 import { toast } from "./toasts.js";
 import * as settings from "./settings.js";
 import { render, getRoot, libraryTasks } from "./shell.js";
@@ -39,13 +41,6 @@ function currentUrls() {
   return findUrls(input.value);
 }
 
-function trimHistory() {
-  const input = urlInput();
-  if (!input) return;
-  input.value = "";
-  patchHistoryHint();
-}
-
 export function patchHistoryHint() {
   const input = urlInput();
   const raw = input?.value || "";
@@ -62,27 +57,23 @@ export function patchHistoryHint() {
   }
   const hint = getRoot()?.querySelector("[data-batch-hint]");
   if (!hint) return;
+  patchComposerSelection(state());
   const count = currentUrls().length;
   hint.hidden = count <= 1;
   hint.textContent = count > 1 ? t("batchHint", count) : "";
 }
 
-function basePayload(overrides = {}) {
-  const appState = state();
+function basePayload(appState, urls, selection) {
+  const { probe } = selection;
   return {
-    urls: currentUrls(),
-    quality: appState.commandQuality || appState.settings.quality || "best",
-    formatId: "",
+    urls,
+    ...selection.payload,
     outputDir: appState.settings.outputDir || "",
     outputTemplate: appState.settings.outputTemplate || "",
     playlistMode: appState.settings.playlistMode === "all" ? "playlist" : appState.settings.playlistMode === "single" ? "single" : "auto",
     playlistItems: appState.settings.playlistItems || "",
-    audioFormat: appState.settings.audioFormat || "mp3",
     embedMetadata: appState.settings.embedMetadata,
-    embedThumbnail: appState.parserOptions?.embedThumbnail ?? appState.settings.embedThumbnail,
-    writeSubtitles: appState.parserOptions?.embedSubtitles ?? false,
     writeAutoSubtitles: appState.settings.writeAutoSubtitles,
-    embedSubtitles: appState.parserOptions?.embedSubtitles ?? appState.settings.embedSubtitles,
     writeInfoJson: appState.settings.writeInfoJson,
     subtitleLangs: appState.settings.subtitleLangs || "",
     cookiesBrowser: "",
@@ -94,21 +85,20 @@ function basePayload(overrides = {}) {
     concurrentFragments: "",
     useJsRuntime: appState.settings.useJsRuntime,
     customArgs: [],
-    title: "",
-    thumbnail: "",
-    duration: null,
-    ...overrides,
+    title: probe?.title || "",
+    thumbnail: probe?.thumbnail || "",
+    duration: probe?.duration ?? null,
   };
 }
 
-async function submit(payload, successMessage) {
+async function submit(payload) {
   if (!payload.urls.length) {
     toast(t("needUrl"), "warning");
     return null;
   }
   try {
     const task = await call("start_download", { payload });
-    toast(successMessage || t("toastStarted"), "success");
+    toast(t("toastStarted"), "success");
     await refresh();
     return task;
   } catch (error) {
@@ -148,7 +138,7 @@ function dismissPreview() {
 }
 
 async function analyzeCurrent() {
-  if (state().analyzing) return;
+  if (state().analyzing || state().submitting) return;
   const input = urlInput();
   const raw = input?.value?.trim() || "";
   const url = findUrl(raw);
@@ -160,7 +150,10 @@ async function analyzeCurrent() {
 
   const seq = ++analyzeSeq;
 
-  patch({ analyzing: true, probeError: null, parserOpen: true });
+  patch({
+    analyzing: true, parserOpen: true, probe: null, probeUrl: null,
+    selectedFormatId: "", parserOptions: {},
+  });
   render(state());
 
   try {
@@ -176,7 +169,6 @@ async function analyzeCurrent() {
       selectedFormatId: recommended?.id || "",
     });
     if (!probe?.ok) toast(probe?.error || t("analyzingFailed"), "error", 6000);
-    else toast(t("toastAnalyzed"), "success", 2000);
   } catch (error) {
     if (seq !== analyzeSeq || !state().parserOpen) return;
     patch({ analyzing: false, probe: { ok: false, error: String(error), log: [] } });
@@ -185,74 +177,41 @@ async function analyzeCurrent() {
   render(state());
 }
 
-async function downloadCurrent() {
+async function downloadCurrent(fromPicker = false, playlistMode = null) {
   const appState = state();
-  const urls = currentUrls();
-  if (!urls.length) {
-    toast(t("needUrl"), "warning");
-    return;
+  if (appState.submitting || appState.analyzing) return;
+  const input = urlInput();
+  const raw = input?.value;
+  // Analysis covers the first URL only. Keep other pasted links for later.
+  const urls = fromPicker ? [appState.probeUrl] : currentUrls();
+  const selection = selectionFor(appState, urls);
+  const { probe } = selection;
+  const payload = basePayload(appState, urls, selection);
+  if (playlistMode) {
+    payload.playlistMode = playlistMode;
+  } else if (probe?.kind === "playlist" && appState.settings.playlistMode === "ask") {
+    payload.playlistMode = window.confirm(`${probe.title} — ${t("downloadAll")}?`) ? "playlist" : "single";
   }
 
-  const probe = appState.probe;
-  const matchesProbe = probe?.ok && appState.probeUrl && urls.length === 1 && urls[0] === appState.probeUrl;
-
-  const overrides = {
-    title: matchesProbe ? probe.title : "",
-    thumbnail: matchesProbe ? probe.thumbnail || "" : "",
-    duration: matchesProbe ? probe.duration ?? null : null,
-  };
-
-  // An explicit format choice from the analysis panel wins over the preset.
-  if (matchesProbe && appState.selectedFormatId) {
-    const chosen = probe.formats?.find((format) => format.id === appState.selectedFormatId);
-    overrides.formatId = chosen?.kind === "video"
-      ? `${appState.selectedFormatId}+ba[protocol!*=m3u8]/${appState.selectedFormatId}+ba/b`
-      : appState.selectedFormatId;
-    overrides.quality = chosen?.kind === "audio" ? "audio" : "best";
-  }
-
-  if (matchesProbe && probe.kind === "playlist" && appState.settings.playlistMode === "ask") {
-    // Let the user confirm before pulling an entire playlist.
-    const proceed = window.confirm(`${probe.title} — ${t("downloadAll")}?`);
-    overrides.playlistMode = proceed ? "playlist" : "single";
-  }
-
-  const task = await submit(basePayload(overrides));
-  if (task) {
-    trimHistory();
-    patch({ probe: null, probeUrl: null, parserOpen: false, selectedFormatId: "", tab: "queue", taskFilter: 'all' });
+  patch({ submitting: true });
+  render(state());
+  try {
+    const task = await submit(payload);
+    if (!task) return;
+    if (input && input.value === raw) {
+      input.value = fromPicker ? currentUrls().slice(1).join("\n") : "";
+      patchHistoryHint();
+    }
+    patch({ probe: null, probeUrl: null, parserOpen: false, parserOptions: {}, selectedFormatId: "", tab: "queue", taskFilter: "all" });
+  } finally {
+    patch({ submitting: false });
     render(state());
   }
 }
 
 function selectFormat(formatId) {
   patch({ selectedFormatId: formatId });
-  // Patch the existing panel instead of re-rendering it, so the scroll
-  // position inside a long format list is preserved.
-  const root = getRoot();
-  root?.querySelectorAll("[data-action='select-format']").forEach((card) => {
-    const selected = card.dataset.formatId === formatId;
-    card.classList.toggle("selected", selected);
-    card.setAttribute("aria-pressed", String(selected));
-  });
-}
-
-async function downloadPlaylist(playlistMode) {
-  const appState = state();
-  const probe = appState.probe;
-  const urls = currentUrls();
-  const payload = basePayload({
-    urls: urls.length ? urls : appState.probeUrl ? [appState.probeUrl] : [],
-    playlistMode,
-    title: probe?.title || "",
-    thumbnail: probe?.thumbnail || "",
-  });
-  const task = await submit(payload);
-  if (task) {
-    trimHistory();
-    patch({ probe: null, probeUrl: null, parserOpen: false, selectedFormatId: "", tab: "queue", taskFilter: "all" });
-    render(state());
-  }
+  patchPickerSelection(state());
 }
 
 async function pasteFromClipboard() {
@@ -615,9 +574,14 @@ const HANDLERS = {
     }
   },
   download: () => downloadCurrent(),
-  "download-selected": () => downloadCurrent(),
-  "download-playlist": () => downloadPlaylist("playlist"),
-  "download-single": () => downloadPlaylist("single"),
+  "edit-options": () => {
+    if (state().submitting || !selectionFor(state(), currentUrls()).probe) return;
+    patch({ parserOpen: true });
+    render(state());
+  },
+  "download-selected": () => downloadCurrent(true),
+  "download-playlist": () => downloadCurrent(true, "playlist"),
+  "download-single": () => downloadCurrent(true, "single"),
   paste: () => pasteFromClipboard(),
   "select-format": (_event, target) => selectFormat(target.dataset.formatId),
   "dismiss-preview": () => {
@@ -629,9 +593,9 @@ const HANDLERS = {
     if (!url) return;
     const input = urlInput();
     if (input) {
-      input.value = url;
+      input.value = [url, ...currentUrls().slice(1)].join("\n");
       patchHistoryHint();
-      input.focus();
+      void analyzeCurrent();
     }
   },
   "open-cookie-settings": () => {
@@ -756,10 +720,13 @@ export function installActions(root) {
     const target = event.target;
     if (target.matches('[data-quality-preset]')) {
       patch({commandQuality:target.value,selectedFormatId:''});
+      patchComposerSelection(state());
       return;
     }
     if (target.dataset.parserOption) {
-      patch({parserOptions:{...state().parserOptions,[target.dataset.parserOption]:target.checked}});
+      const value = target.type === 'checkbox' ? target.checked : target.value;
+      patch({parserOptions:{...state().parserOptions,[target.dataset.parserOption]:value}});
+      patchPickerSelection(state());
       return;
     }
     if (!target?.dataset?.setting) return;
@@ -779,7 +746,7 @@ export function installActions(root) {
     const dialog = document.querySelector(".parser-dialog, [data-settings-host]:not([hidden]) .modal");
     if (dialog && event.key === "Tab") {
       const controls = [
-        ...dialog.querySelectorAll('button:not(:disabled), input, select, textarea, [tabindex="0"]'),
+        ...dialog.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea, [tabindex="0"]'),
       ].filter((node) => node.getClientRects().length);
       const first = controls[0];
       const last = controls.at(-1);

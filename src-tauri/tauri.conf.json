@@ -42,6 +42,7 @@
     "licenseFile": "../LICENSE",
     "resources": {
       "resources/yt-dlp-plugins/douyin-compat/yt_dlp_plugins/extractor/yuki_douyin.py": "yt-dlp-plugins/douyin-compat/yt_dlp_plugins/extractor/yuki_douyin.py",
+      "resources/yt-dlp-plugins/bilibili-danmaku/yt_dlp_plugins/postprocessor/yuki_danmaku.py": "yt-dlp-plugins/bilibili-danmaku/yt_dlp_plugins/postprocessor/yuki_danmaku.py",
       "../LICENSE": "licenses/Yuki-LICENSE.txt",
       "../THIRD_PARTY_NOTICES.md": "licenses/THIRD_PARTY_NOTICES.md",
       "../licenses/": "licenses/fonts/"

@@ -136,6 +136,7 @@ function previewStub(command, args) {
             assetSize: 41_200_000,
             releaseUrl: "https://github.com/BtbN/FFmpeg-Builds/releases",
             missing: false,
+            managedExternally: false,
             error: null,
           }
         : {
@@ -148,6 +149,7 @@ function previewStub(command, args) {
             publishedAt: "2026-08-19T23:48:43Z",
             releaseUrl: "https://github.com/yt-dlp/yt-dlp/releases/tag/2026.08.19",
             missing: false,
+            managedExternally: false,
             error: null,
           };
     }

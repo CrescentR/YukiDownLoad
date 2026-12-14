@@ -5,20 +5,16 @@
  * so format choice is based on real data instead of a hardcoded label.
  */
 
-import { $, escapeHtml, formatBytes, formatCount, formatDuration, safeImageUrl } from "../core/util.js";
+import { $, escapeHtml, findUrls, formatCount, formatDuration, safeImageUrl } from "../core/util.js";
+import { describeSelection, selectionFor } from "../core/selection.js";
 import { t } from "../core/i18n.js";
+import { enhanceSelects } from "./select.js";
 import { icon } from "./icons.js";
 
 const KIND_ICON = {
   muxed: "film",
   video: "film",
   audio: "music",
-};
-
-const KIND_LABEL = {
-  muxed: "muxed",
-  video: "videoOnly",
-  audio: "audioOnly",
 };
 
 function hostOf(url) {
@@ -47,17 +43,16 @@ function formatTags(format) {
   return tags;
 }
 
-function formatCard(format, selectedId) {
-  const selected = format.id === selectedId;
+function formatCard(format) {
   const kindIcon = KIND_ICON[format.kind] || "film";
   const tags = formatTags(format);
   const meta = tags.length
     ? tags.map(([text, kind]) => `<span class="format-tag ${kind}">${escapeHtml(text)}</span>`).join("")
     : escapeHtml(format.id);
   return `
-    <button class="format-card ${selected ? "selected" : ""}" type="button"
-            data-action="select-format" data-format-id="${escapeHtml(format.id)}" aria-pressed="${selected}"
-            title="${escapeHtml(`${t("downloadThis")} — -f ${format.id}`)}">
+    <button class="format-card" type="button"
+            data-action="select-format" data-format-id="${escapeHtml(format.id)}"
+            title="${escapeHtml(`${t("chooseFormat")} — -f ${format.id}`)}">
       <span class="format-icon">${icon(kindIcon, { size: 15 })}</span>
       <span class="format-text">
         <span class="format-title">
@@ -71,20 +66,14 @@ function formatCard(format, selectedId) {
 }
 
 function headMarkup(probe) {
-  const subtitle =
-    probe.kind === "playlist"
-      ? t("playlistCountLabel", probe.playlistCount || probe.entries.length)
-      : [probe.uploader, probe.duration ? formatDuration(probe.duration) : null]
-          .filter(Boolean)
-          .join(" · ");
-
   const facts = [];
-  if (probe.uploader) facts.push(`<span>${icon("upload", { size: 12 })}${escapeHtml(probe.uploader)}</span>`);
-  if (probe.duration) {
-    facts.push(
-      `<span>${icon("clock", { size: 12 })}${escapeHtml(formatDuration(probe.duration) || "")}</span>`,
-    );
+  if (probe.kind === "playlist") {
+    facts.push(`<span>${escapeHtml(t("playlistCountLabel", probe.playlistCount || probe.entries.length))}</span>`);
   }
+  if (probe.subtitleLangs?.length) {
+    facts.push(`<span>${escapeHtml(t("subtitleTracks", probe.subtitleLangs.length))}</span>`);
+  }
+  if (probe.uploader) facts.push(`<span>${icon("upload", { size: 12 })}${escapeHtml(probe.uploader)}</span>`);
   if (probe.viewCount) {
     facts.push(`<span>${icon("eye", { size: 12 })}${escapeHtml(formatCount(probe.viewCount) || "")}</span>`);
   }
@@ -116,13 +105,8 @@ function headMarkup(probe) {
       <div class="preview-thumb">${thumb}${badge}</div>
       <div class="preview-meta">
         <h3>${escapeHtml(probe.title || t("untitled"))}</h3>
-        ${subtitle ? `<div class="kv" style="margin-bottom:6px"><span>${escapeHtml(subtitle)}</span></div>` : ""}
         <div class="kv">${facts.join("")}</div>
-        ${probe.log?.length ? "" : ""}
       </div>
-      <button class="btn icon ghost" type="button" data-action="dismiss-preview" title="${t("close")}">
-        ${icon("x", { size: 15 })}
-      </button>
     </div>
   `;
 }
@@ -146,15 +130,25 @@ function entriesMarkup(probe) {
   return `<div class="entry-list">${rows}${more}</div>`;
 }
 
-function qualityNotice(probe) {
-  const bili = /bilibili/i.test(probe.extractor || '') || /(?:^|\.)bilibili\.com$/.test((() => {try {return new URL(probe.webpageUrl).hostname;} catch {return '';}})());
+function qualityNotice(probe, bili) {
   const maxHeight = Math.max(0, ...(probe.formats || []).map(format => format.height || 0));
   const restricted = probe.warnings?.some(line => /Format\(s\).*are missing/.test(line));
   if (!bili || (!restricted && maxHeight >= 2160)) return '';
   return `<div class="parser-notice"><p>${escapeHtml(t('biliQualityHint').replace('{height}', String(maxHeight || '—')))}</p><button class="btn outline sm" data-action="open-cookie-settings">${t('configureCookies')}</button></div>`;
 }
 
-function videoBody(probe, selectedId, state) {
+function danmakuOption(selection) {
+  if (!selection.bili) return "";
+  const current = selection.payload.danmakuMode;
+  return `<label class="parser-check"><span>${t("danmakuMode")}</span>
+    <select class="input w-md" data-parser-option="danmakuMode" aria-label="${t("danmakuMode")}">
+      <option value="off" ${current === "off" ? "selected" : ""}>${t("danmakuOff")}</option>
+      <option value="ass" ${current === "ass" ? "selected" : ""}>${t(selection.payload.quality === "audio" ? "danmakuAudio" : "danmakuAss")}</option>
+      <option value="danmakuOnly" ${current === "danmakuOnly" ? "selected" : ""}>${t("danmakuOnly")}</option>
+    </select></label>`;
+}
+
+function videoBody(probe, bili) {
   if (!probe.formats?.length) {
     return `<p class="dep-note">${t("analyzingFailed")}</p>`;
   }
@@ -165,42 +159,89 @@ function videoBody(probe, selectedId, state) {
     ["formatGroupAudio", "music", probe.formats.filter((format) => format.kind === "audio")],
   ].filter(([, , formats]) => formats.length);
   return `
-    ${qualityNotice(probe)}
+    ${qualityNotice(probe, bili)}
     <div class="format-groups">
       ${groups.map(([key, glyph, formats]) => `
         <section class="format-group">
           <h4 class="format-group-title">${icon(glyph, { size: 12 })}<span>${t(key)}</span><span class="format-group-count">${formats.length}</span></h4>
-          <div class="format-grid">${formats.map((format) => formatCard(format, selectedId)).join("")}</div>
+          <div class="format-grid">${formats.map(formatCard).join("")}</div>
         </section>`).join("")}
-    </div>
-    <div class="parser-extras"><div class="eyebrow">${t('embedOptions')}</div>
-      ${[['embedSubtitles','embedSubtitles'],['embedThumbnail','embedThumbnail']].map(([key,label])=>`<label class="parser-check"><input type="checkbox" data-parser-option="${key}" ${(state.parserOptions?.[key] ?? state.settings[key])?'checked':''}/> <span>${t(label)}</span></label>`).join('')}
-    </div>
-    <div class="preview-actions">
-      <button class="btn primary" type="button" data-action="download-selected">
-        ${icon("arrow-down-to-line", { size: 15 })}<span>${t("downloadThis")}</span>
-      </button>
-      ${
-        probe.subtitleLangs?.length
-          ? `<span class="chip">${escapeHtml(t("subtitleTracks", probe.subtitleLangs.length))}</span>`
-          : ""
-      }
     </div>
   `;
 }
 
-function playlistBody(probe) {
-  return `
-    ${entriesMarkup(probe)}
+function pickerFooter(selection) {
+  const { probe } = selection;
+  const playlist = probe.kind === "playlist";
+  if (!playlist && !probe.formats?.length) return "";
+  const checks = playlist ? "" : ["embedSubtitles", "embedThumbnail"].map(key =>
+    `<label class="parser-check"><input type="checkbox" data-parser-option="${key}"/><span>${t(key)}</span></label>`
+  ).join("");
+  const extras = checks + danmakuOption(selection);
+  const buttons = playlist ? `
+    <button class="btn outline" type="button" data-action="download-single"><span></span></button>
+    <button class="btn primary" type="button" data-action="download-playlist">${icon("arrow-down-to-line", { size: 15 })}<span></span></button>`
+    : `<button class="btn primary" type="button" data-action="download-selected">
+        ${icon("arrow-down-to-line", { size: 15 })}<span></span>
+      </button>`;
+  return `<footer class="parser-footer">
+    ${extras ? `<div class="parser-extras">${extras}</div>` : ""}
     <div class="preview-actions">
-      <button class="btn primary" type="button" data-action="download-playlist">
-        ${icon("arrow-down-to-line", { size: 15 })}<span>${t("downloadAll")}</span>
-      </button>
-      <button class="btn outline" type="button" data-action="download-single">
-        ${icon("film", { size: 15 })}<span>${t("playlistSingle")}</span>
-      </button>
+      <div class="selection-summary" role="status" aria-atomic="true" aria-label="${t("selected")}">
+        <strong data-selection-title></strong><span data-selection-details></span>
+      </div>
+      ${buttons}
     </div>
-  `;
+  </footer>`;
+}
+
+export function patchPickerSelection(state) {
+  const host = $("[data-preview]");
+  const footer = $(".parser-footer", host);
+  if (!footer) return;
+  const selection = selectionFor(state, [state.probeUrl]);
+  const { only, payload, format } = selection;
+  const { title, details } = describeSelection(selection);
+  $("[data-selection-title]", footer).textContent = title;
+  $("[data-selection-details]", footer).textContent = details;
+  const button = $('[data-action="download-selected"] span', footer);
+  if (button) {
+    button.textContent = t(only ? "downloadAss" : "startDownload");
+  } else {
+    $('[data-action="download-single"] span', footer).textContent = t(only ? "singleAss" : "playlistSingle");
+    $('[data-action="download-playlist"] span', footer).textContent = t(only ? "playlistAss" : "downloadAll");
+  }
+  for (const check of footer.querySelectorAll("input[data-parser-option]")) {
+    check.checked = payload[check.dataset.parserOption];
+    check.disabled = only;
+  }
+  const mode = $('select[data-parser-option="danmakuMode"]', footer);
+  if (mode) {
+    const label = t(payload.quality === "audio" ? "danmakuAudio" : "danmakuAss");
+    if (mode.options[1].textContent !== label) {
+      mode.options[1].textContent = label;
+      enhanceSelects(footer);
+    }
+  }
+  for (const card of host.querySelectorAll(".format-card")) {
+    const selected = !only && card.dataset.formatId === format?.id;
+    card.disabled = only;
+    card.classList.toggle("selected", selected);
+    card.setAttribute("aria-pressed", String(selected));
+  }
+}
+
+export function patchComposerSelection(state) {
+  const edit = $('[data-action="edit-options"]');
+  const selection = selectionFor(state, findUrls($("[data-url-input]").value));
+  const visible = !state.parserOpen && (selection.probe?.kind === "playlist" || !!selection.probe?.formats?.length);
+  edit.hidden = !visible;
+  edit.closest(".command-header").classList.toggle("has-format", visible && !!(selection.format || selection.only));
+  if (!visible) return;
+  const { title, details } = describeSelection(selection);
+  const summary = [title, details].filter(Boolean).join(" · ");
+  $("[data-composer-summary]", edit).textContent = summary;
+  edit.title = summary;
 }
 
 function errorMarkup(probe, settings) {
@@ -246,7 +287,6 @@ function signature(state) {
     JSON.stringify(probe.formats || []),
     JSON.stringify(probe.warnings || []),
     probe.entries?.length || 0,
-    state.selectedFormatId,
     state.language,
   ].join("|");
 }
@@ -264,20 +304,32 @@ export function patchPreview(state) {
     return;
   }
 
-  const sig = [signature(state),state.analyzing,state.parserOpen,JSON.stringify(state.parserOptions)].join('|');
+  const sig = [signature(state), state.analyzing, state.parserOpen].join("|");
   if (host.dataset.sig === sig) return;
-  const scrollTop = host.querySelector('.format-groups')?.scrollTop || 0;
-  const focusKey = host.contains(document.activeElement) ? document.activeElement.dataset.parserOption : null;
   host.dataset.sig = sig;
 
-  const body = state.analyzing
-    ? `<div class="parser-loading">${icon('loader',{size:22,class:'spin'})}<strong>${t('analyzing')}</strong><span>${t('parserHint')}</span></div>`
-    : !probe.ok ? errorMarkup(probe, state.settings)
-    : `${headMarkup(probe)}<div class="preview-body">${probe.kind === 'playlist' ? playlistBody(probe) : videoBody(probe,state.selectedFormatId,state)}</div>`;
-  host.innerHTML = `<div class="parser-scrim"><section class="preview parser-dialog" role="dialog" aria-modal="true" aria-labelledby="parser-title"><header class="parser-title"><div><div class="eyebrow">${t('parserTitle')}</div><h2 id="parser-title">${t('chooseFormat')}</h2><p>${t('parserHint')}</p></div><button class="btn icon ghost" data-action="dismiss-preview" aria-label="${t('close')}">${icon('x',{size:15})}</button></header>${body}</section></div>`;
-  const groups=host.querySelector('.format-groups'); if(groups) groups.scrollTop=scrollTop;
-  if(focusKey) host.querySelector(`[data-parser-option="${focusKey}"]`)?.focus({preventScroll:true});
-  else if (!host.contains(document.activeElement)) host.querySelector('button')?.focus({preventScroll:true});
+  let content;
+  if (state.analyzing) {
+    content = `<div class="parser-loading">${icon("loader", { size: 22, class: "spin" })}<strong>${t("analyzing")}</strong><span>${t("parserHint")}</span></div>`;
+  } else if (!probe.ok) {
+    content = `<div class="parser-scroll">${errorMarkup(probe, state.settings)}</div>`;
+  } else {
+    const selection = selectionFor(state, [state.probeUrl]);
+    const body = probe.kind === "playlist" ? entriesMarkup(probe) : videoBody(probe, selection.bili);
+    content = `<div class="parser-scroll">${headMarkup(probe)}<div class="preview-body">${body}</div></div>
+      ${pickerFooter(selection)}`;
+  }
+  host.innerHTML = `<div class="parser-scrim">
+    <section class="preview parser-dialog" role="dialog" aria-modal="true" aria-labelledby="parser-title">
+      <header class="parser-title">
+        <h2 id="parser-title">${t(state.analyzing || !probe.ok ? "parserTitle" : "chooseFormat")}</h2>
+        <button class="btn icon ghost" data-action="dismiss-preview" aria-label="${t("close")}">${icon("x", { size: 15 })}</button>
+      </header>
+      ${content}
+    </section>
+  </div>`;
+  patchPickerSelection(state);
+  host.querySelector("button")?.focus({ preventScroll: true });
 }
 
 export function renderPreview(state) {
