@@ -1,6 +1,6 @@
 [package]
 name = "yuki"
-version = "0.3.4"
+version = "0.4.0"
 description = "Yuki - a fast, focused desktop front-end for yt-dlp"
 authors = ["Yuki"]
 edition = "2021"
