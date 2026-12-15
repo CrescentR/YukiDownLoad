@@ -434,7 +434,7 @@ node devscripts/inspect-ui.mjs http://127.0.0.1:1420/ qa-settings.png 1180 800 d
 ### CI & releases
 
 - **[`yuki-ci.yml`](.github/workflows/yuki-ci.yml)** — release metadata checks, front-end build and Rust tests on Windows, Ubuntu and macOS.
-- **[`yuki-release.yml`](.github/workflows/yuki-release.yml)** — on manual dispatch or a `yuki-v*` tag, builds Windows NSIS, Linux AppImage / deb and macOS (Apple Silicon & Intel) DMG. Tags also create a **draft Release** with the installers attached. Manual runs can tick `devtools` for a diagnostic build with the Web Inspector enabled.
+- **[`yuki-release.yml`](.github/workflows/yuki-release.yml)** — on manual dispatch or a `yuki-v*` tag, builds Windows NSIS, Linux AppImage / deb and macOS (Apple Silicon & Intel) DMG. Tags also publish a Release with the installers attached and mark it **Latest**. Manual runs can tick `devtools` for a diagnostic build with the Web Inspector enabled.
 
 ## 🤝 Contributing
 

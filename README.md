@@ -434,7 +434,7 @@ node devscripts/inspect-ui.mjs http://127.0.0.1:1420/ qa-settings.png 1180 800 d
 ### CI 与发布
 
 - **[`yuki-ci.yml`](.github/workflows/yuki-ci.yml)**：在 Windows、Ubuntu、macOS 上执行发布元数据检查、前端构建与 Rust 测试。
-- **[`yuki-release.yml`](.github/workflows/yuki-release.yml)**：手动触发或推送 `yuki-v*` 标签时构建 Windows NSIS、Linux AppImage / deb、macOS（Apple Silicon 与 Intel）DMG；推送标签时会自动创建附带安装包的**草稿 Release**。手动触发时可勾选 `devtools` 生成带 Web Inspector 的诊断版本。
+- **[`yuki-release.yml`](.github/workflows/yuki-release.yml)**：手动触发或推送 `yuki-v*` 标签时构建 Windows NSIS、Linux AppImage / deb、macOS（Apple Silicon 与 Intel）DMG；推送标签时会自动发布附带安装包的 Release，并设为 **Latest**。手动触发时可勾选 `devtools` 生成带 Web Inspector 的诊断版本。
 
 ## 🤝 参与贡献
 
